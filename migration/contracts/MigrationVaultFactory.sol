@@ -46,8 +46,9 @@ contract MigrationVaultFactory is Ownable2Step {
      * @notice Create the vault at `predictVault(salt)`. Its settings can never change.
      * @param team The project's wallet. It must be the pledge contract's initiator, and it must
      *             create the launch itself, because the vault only accepts a launch it created.
+     * @param terms Limits the launch must meet, shown to pledgers before they pledge.
      */
-    function createVault(bytes32 salt, uint64 sourceChainSelector, address sourcePledge, address team)
+    function createVault(bytes32 salt, uint64 sourceChainSelector, address sourcePledge, address team, MigrationVault.Terms calldata terms)
         external
         onlyOwner
         returns (address vault)
@@ -60,7 +61,8 @@ contract MigrationVaultFactory is Ownable2Step {
                 sourcePledge: sourcePledge,
                 team: team,
                 launchFactory: ILaunchFactory(launchFactory),
-                weth: weth
+                weth: weth,
+                terms: terms
             })
         );
         isVault[vault] = true;

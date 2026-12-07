@@ -44,4 +44,44 @@ interface ILaunchToken is IERC20 {
     function contributions(address account) external view returns (uint256);
 
     function MIN_CONTRIBUTION() external view returns (uint256);
+
+    // ---- launch terms, fixed at construction (TokenSelectToken v2 public getters)
+    function initialSupply() external view returns (uint256);
+
+    function presaleAllocation() external view returns (uint256);
+
+    function teamAllocation() external view returns (uint256);
+
+    function marketingAllocation() external view returns (uint256);
+
+    function communityRewardsAllocation() external view returns (uint256);
+
+    function creatorFeeNoReferrer() external view returns (uint256);
+
+    function creatorFeeWithReferrer() external view returns (uint256);
+
+    function holderFeeRate() external view returns (uint256);
+
+    /// @dev Team, marketing and community vesting: start delay and duration of each, in seconds.
+    function getVestingSchedules() external view returns (uint40, uint40, uint40, uint40, uint40, uint40);
+
+    /// @dev Team, marketing and community stream recipients.
+    function getStreamRecipients() external view returns (address, address, address);
+
+    /// @dev The StreamManager that turns the allocations into Sablier streams after migration.
+    function streamManager() external view returns (address);
+}
+
+/// @notice The parts of token.select's StreamManager the vault reads.
+interface IStreamManager {
+    function getStreamIds(address tokenContract) external view returns (uint256[] memory);
+
+    function getSablierAddresses() external view returns (address lockupAddress, address batchLockupAddress);
+}
+
+/// @notice The parts of Sablier Lockup the vault calls. Anyone may withdraw a stream to its recipient.
+interface ISablierLockup {
+    function getRecipient(uint256 streamId) external view returns (address);
+
+    function withdrawMax(uint256 streamId, address to) external payable returns (uint128);
 }

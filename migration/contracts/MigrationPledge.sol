@@ -3,6 +3,7 @@ pragma solidity 0.8.26;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 import {IUniswapV2Router, IUniswapV2Factory} from "./interfaces/IUniswapV2Router.sol";
 import {IUniswapV2Pair} from "./interfaces/IUniswapV2Pair.sol";
@@ -22,10 +23,12 @@ import {PriceGuard} from "./libraries/PriceGuard.sol";
  *
  *         The project (the initiator) sells in three steps, each at least `twapWindow` apart:
  *         prepare, arm, sell. Arming fixes each pool's reference price (its average since
- *         preparing); the sale is refused if a pool's price has fallen
- *         more than `maxDropBps` below it, or if it raises less than the armed minimum. A rise is fine: it means more ETH. In the same transaction the
- *         contract sells across the pools, sends the list's root and totals to the vault through
- *         Chainlink CCIP, and sends the ETH to the vault through Across. No one else signs.
+ *         preparing) and the contract's own quote for the sale. At the sale, a pool whose price has
+ *         fallen more than `maxDropBps` below its reference is left out, and the sale is refused if
+ *         it raises less than the armed minimum. A rise is fine: it means more ETH. The contract
+ *         picks the split itself, by each pool's token reserve. In the same transaction it sends
+ *         the list's root, totals and the tokens' reference value to the vault through Chainlink
+ *         CCIP, and the ETH to the vault through Across. No one else signs.
  *
  *         Pledging closes at `pledgeClosesAt` (at or before `saleOpensAt`); the sale can't be
  *         prepared before then, so the list is fixed before the sale is quoted.
@@ -118,6 +121,9 @@ contract MigrationPledge {
     mapping(address => uint256) public pledged; // received by the contract, for withdrawals
     mapping(address => uint256) public sent; // sent by the pledger, before tax, for the snapshot cap
     uint256 public totalPledged;
+    /// @notice Tokens pledgers sent, before any transfer tax. With `totalPledged` it gives the
+    ///         token's measured tax, which the contract's own sale quote allows for.
+    uint256 public totalSent;
 
     struct Leaf {
         address payout;
@@ -131,7 +137,11 @@ contract MigrationPledge {
     uint256 public preparedAt;
     uint256[] private _preparedCumulatives; // per venue: price accumulator when prepared
     uint256 public armedAt;
-    uint256 public armedMinEth; // least ETH the sale must raise, quoted by the initiator at arming
+    uint256 public armedMinEth; // least ETH the sale must raise: the contract's own quote at arming, less maxDropBps
+    /// @notice What the pledged tokens were worth in ETH at arming, at each pool's average price since
+    ///         `prepare`, before any price impact. Sent to the vault, which requires the launch to top
+    ///         pledgers up by the shortfall between this and the ETH that reaches it (HEY GHSA-c6hr).
+    uint256 public armedRefValue;
     uint256[] private _armedRef; // per venue: average price from prepare() to arm()
     uint256 public ethRaised;
     bytes32 public listRoot;
@@ -173,8 +183,7 @@ contract MigrationPledge {
     error OutsideSaleWindow();
     error NotArmed();
     error NotPrepared();
-    error PriceMoved(uint256 venue);
-    error InvalidSplit();
+    error NoUsablePool();
     error BelowMinimum();
     error BridgeFeeTooHigh();
     error FeeTooHigh();
@@ -326,6 +335,7 @@ contract MigrationPledge {
         if (received == 0) revert ZeroAmount();
 
         sent[msg.sender] += amount;
+        totalSent += amount;
         pledged[msg.sender] += received;
         totalPledged += received;
 
@@ -367,9 +377,13 @@ contract MigrationPledge {
      *         `twapWindow + ARM_VALIDITY` from now, refused if a pool's price is then more than
      *         `maxDropBps` below its reference. Each arming uses up its preparation, so arming
      *         again after a dump needs a new `prepare` and a full `twapWindow` of the lower price.
-     * @param minEth Least ETH the sale must raise: the page's quote at arming, less `maxDropBps`.
-     *               A pool reshaped after arming (liquidity moved out of range at the same price,
-     *               which the price check can't see) makes the sale fall short and revert.
+     *
+     *         The contract quotes the sale itself: every pool, split by each pool's token reserve,
+     *         at the pool's reference price and current depth, less the token's measured transfer tax. The sale must raise at least that quote less
+     *         `maxDropBps`, whatever the initiator passes (HEY GHSA-c6hr). It also records what the
+     *         pledged tokens were worth at the reference prices (`armedRefValue`).
+     * @param minEth A higher floor the initiator may add, at least `minEthToSell`. It can only raise
+     *               the contract's own minimum, never lower it.
      */
     function arm(uint256 minEth) external onlyInitiator {
         if (state != State.Open) revert NotOpen();
@@ -381,45 +395,93 @@ contract MigrationPledge {
             revert NotPrepared();
         }
         preparedAt = 0; // one arming per preparation
-        armedMinEth = minEth;
         armedAt = block.timestamp;
         delete _armedRef;
-        for (uint256 i; i < _venues.length; ++i) {
+        uint256 count = _venues.length;
+        uint256[] memory rToken = new uint256[](count);
+        uint256[] memory rEth = new uint256[](count);
+        uint256 sumToken;
+        for (uint256 i; i < count; ++i) {
             address pool = _venues[i].pool;
             bool tokenIs0 = IUniswapV2Pair(pool).token0() == address(token);
             _armedRef.push(PriceGuard.v2Average(pool, tokenIs0, _preparedCumulatives[i], block.timestamp - prepared));
+            (rToken[i], rEth[i]) = _reserves(pool, tokenIs0);
+            sumToken += rToken[i];
         }
+
+        // The contract's own quote and the reference value, split the way sell() will split
+        uint256 total = token.balanceOf(address(this));
+        uint256 quote;
+        uint256 refValue;
+        if (sumToken != 0 && total != 0) {
+            for (uint256 i; i < count; ++i) {
+                uint256 amount = Math.mulDiv(total, rToken[i], sumToken);
+                if (amount == 0) continue;
+                refValue += Math.mulDiv(amount, _armedRef[i], 1 << 112);
+                // What reaches the pool after the token's transfer tax, as measured on the pledges
+                uint256 arriving = totalSent == 0 ? amount : Math.mulDiv(amount, totalPledged, totalSent);
+                // Quoted at the reference price, with the pool's current depth, so a pump or dump
+                // around arm() can't move the minimum (Kimi): the pool's reserves at that price
+                (uint256 vToken, uint256 vEth) = _atPrice(rToken[i], rEth[i], _armedRef[i]);
+                quote += _amountOut(arriving, vToken, vEth);
+            }
+        }
+        uint256 ownMin = (quote * (BPS - _config.maxDropBps)) / BPS;
+        armedMinEth = minEth > ownMin ? minEth : ownMin;
+        armedRefValue = refValue;
         emit Armed(block.timestamp, block.timestamp + twapWindow, block.timestamp + twapWindow + ARM_VALIDITY);
+    }
+
+    /// @dev A pool's reserves, token side first.
+    function _reserves(address pool, bool tokenIs0) private view returns (uint256 rToken, uint256 rEth) {
+        (uint112 r0, uint112 r1, ) = IUniswapV2Pair(pool).getReserves();
+        (rToken, rEth) = tokenIs0 ? (uint256(r0), uint256(r1)) : (uint256(r1), uint256(r0));
+    }
+
+    /// @dev The reserves a constant-product pool with the same depth (rToken * rEth) would hold at
+    ///      `price` (ETH per token, UQ112.112).
+    function _atPrice(uint256 rToken, uint256 rEth, uint256 price) private pure returns (uint256 vToken, uint256 vEth) {
+        if (price == 0 || rToken == 0 || rEth == 0) return (0, 0);
+        uint256 k = rToken * rEth; // two uint112 values: can't overflow
+        vToken = Math.sqrt(Math.mulDiv(k, 1 << 112, price));
+        if (vToken == 0) return (0, 0);
+        vEth = k / vToken;
+    }
+
+    /// @dev Uniswap V2's getAmountOut with its 0.3% fee.
+    function _amountOut(uint256 amountIn, uint256 rIn, uint256 rOut) private pure returns (uint256) {
+        if (amountIn == 0 || rIn == 0 || rOut == 0) return 0;
+        uint256 inWithFee = amountIn * 997;
+        return (inWithFee * rOut) / (rIn * 1000 + inWithFee);
     }
 
     /**
      * @notice Sell every token held across the pools, then send the list and the ETH to the vault.
-     * @param splitBps      Share of the tokens for each venue, in the order of venues(), in basis
-     *                      points, adding up to 10,000. Use 0 to skip a venue.
-     * @param minEthOut     Least ETH the sale must raise, from the page's live quote just before
-     *                      (less its slippage allowance). The sale must raise at least the larger of
-     *                      this and `armedMinEth`, so a sandwich around it reverts the whole sale
-     *                      (AuditAgent M-2).
+     *         The contract picks the split: every pool whose price passes the check, in proportion
+     *         to its token reserve, so equal-priced pools end at the same price and none is drained.
+     *         A pool whose price has fallen more than `maxDropBps` below its reference is left out
+     *         (HEY GHSA-c6hr).
+     * @param minEthOut     A higher floor the initiator may add from the page's live quote. The sale
+     *                      must raise at least the larger of this and `armedMinEth`, so a sandwich
+     *                      around it reverts the whole sale (AuditAgent M-2).
      * @param relayerFeeBps Share of the bridged ETH the Across relayer keeps, from a live Across quote.
      *                      `MIN_BRIDGE_FEE_BPS` to `maxBridgeFeeBps`. The vault's amount is worked out
      *                      from what the sale actually raised, so a change in proceeds between the quote
      *                      and the transaction can't make the sale revert (AuditAgent M-1, L-2).
      * @dev msg.value is not used; the CCIP fee comes out of the sale.
      */
-    function sell(uint256[] calldata splitBps, uint256 minEthOut, uint256 relayerFeeBps) external onlyInitiator nonReentrant {
+    function sell(uint256 minEthOut, uint256 relayerFeeBps) external onlyInitiator nonReentrant {
         if (state != State.Open) revert NotOpen();
         if (block.timestamp >= backstopTime || block.timestamp >= _config.saleClosesAt) revert OutsideSaleWindow();
         uint256 armed = armedAt;
         uint256 twapWindow = _config.twapWindow;
         if (armed == 0 || block.timestamp < armed + twapWindow || block.timestamp > armed + twapWindow + ARM_VALIDITY) revert NotArmed();
         if (totalPledged == 0) revert NothingPledged();
-
-        uint256 last = _checkSplit(splitBps);
         if (relayerFeeBps < MIN_BRIDGE_FEE_BPS || relayerFeeBps > _config.maxBridgeFeeBps) revert BridgeFeeTooHigh();
 
         state = State.Sold;
         soldAt = block.timestamp;
-        (uint256 total, uint256 raised) = _sellAll(splitBps, last);
+        (uint256 total, uint256 raised) = _sellAll();
         if (raised < armedMinEth || raised < minEthOut) revert BelowMinimum();
         ethRaised = raised;
 
@@ -428,12 +490,12 @@ contract MigrationPledge {
         bytes32 root = _tree.root();
         listRoot = root;
         uint256 count = _tree.count;
-        _listMessage = abi.encode(root, count, totalPledged, raised, raised);
+        _listMessage = abi.encode(root, count, totalPledged, raised, raised, armedRefValue);
         uint256 fee = ccipRouter.getFee(_config.ccipDestinationSelector, _ccipMessage());
         if (fee * 20 > raised) revert FeeTooHigh();
         uint256 toBridge = raised - fee;
         uint256 outputAmount = _outputFor(toBridge, relayerFeeBps);
-        _listMessage = abi.encode(root, count, totalPledged, raised, outputAmount);
+        _listMessage = abi.encode(root, count, totalPledged, raised, outputAmount, armedRefValue);
         bytes32 messageId = _sendList(fee);
 
         // 2. the ETH, through Across
@@ -449,28 +511,30 @@ contract MigrationPledge {
         return (amount * (BPS - feeBps) + BPS - 1) / BPS;
     }
 
-    /// @dev Checks the split adds up and each pool used passes the price check. Returns the last venue used.
-    function _checkSplit(uint256[] calldata splitBps) private view returns (uint256 last) {
+    /// @dev Sells the whole token balance across every pool that passes the price check, in
+    ///      proportion to each pool's token reserve. The last pool used takes the rounding remainder.
+    function _sellAll() private returns (uint256 total, uint256 raised) {
         uint256 count = _venues.length;
-        if (splitBps.length != count) revert InvalidSplit();
+        uint256[] memory weight = new uint256[](count);
         uint256 sum;
+        uint256 last;
         for (uint256 i; i < count; ++i) {
-            if (splitBps[i] == 0) continue;
-            sum += splitBps[i];
+            address pool = _venues[i].pool;
+            bool tokenIs0 = IUniswapV2Pair(pool).token0() == address(token);
+            if (!PriceGuard.v2Ok(pool, tokenIs0, _armedRef[i], _config.maxDropBps)) continue;
+            (weight[i], ) = _reserves(pool, tokenIs0);
+            if (weight[i] == 0) continue;
+            sum += weight[i];
             last = i;
-            _checkPrice(i);
         }
-        if (sum != BPS) revert InvalidSplit();
-    }
+        if (sum == 0) revert NoUsablePool();
 
-    /// @dev Sells the whole token balance by the split; the last venue used takes the rounding remainder.
-    function _sellAll(uint256[] calldata splitBps, uint256 last) private returns (uint256 total, uint256 raised) {
         total = token.balanceOf(address(this));
         uint256 ethBefore = address(this).balance;
         uint256 remaining = total;
-        for (uint256 i; i < splitBps.length; ++i) {
-            if (splitBps[i] == 0) continue;
-            uint256 amount = i == last ? remaining : (total * splitBps[i]) / BPS;
+        for (uint256 i; i < count; ++i) {
+            if (weight[i] == 0) continue;
+            uint256 amount = i == last ? remaining : Math.mulDiv(total, weight[i], sum);
             remaining -= amount;
             if (amount != 0) _sellInto(_venues[i], amount);
         }
@@ -478,19 +542,12 @@ contract MigrationPledge {
         raised = address(this).balance - ethBefore;
     }
 
-    function _checkPrice(uint256 i) private view {
-        address pool = _venues[i].pool;
-        bool tokenIs0 = IUniswapV2Pair(pool).token0() == address(token);
-        bool ok = PriceGuard.v2Ok(pool, tokenIs0, _armedRef[i], _config.maxDropBps);
-        if (!ok) revert PriceMoved(i);
-    }
-
     function _sellInto(Venue memory v, uint256 amount) private {
         token.forceApprove(v.router, amount);
         address[] memory path = new address[](2);
         path[0] = address(token);
         path[1] = weth;
-        // No minimum per swap: the whole sale is held to `armedMinEth` and `minEthToSell`
+        // No minimum per swap: the whole sale is held to `armedMinEth`
         IUniswapV2Router(v.router).swapExactTokensForETHSupportingFeeOnTransferTokens(amount, 0, path, address(this), block.timestamp);
         token.forceApprove(v.router, 0);
     }
