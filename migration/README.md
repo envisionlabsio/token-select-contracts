@@ -26,4 +26,13 @@ Version at `54b8974` (8 Dec 2026), test wallet owner `0x3200D5eaeF8b7A5D7994f596
 | Robinhood Chain | MigrationVault (implementation) | `0xfdbD556f9b3Cc3e4ABa9342A76d23f15D77c926f` |
 | Robinhood Chain | MigrationVaultFactory | `0xa45f2db0861b2c1A64903d9598E95FA428D81AE5` |
 
-Deploys of this version will be listed here.
+Version at `cf79810` (this code, 10 Dec 2026), test deploy owned by deploy wallet `0xBCb9FE12f505650cd1C54A9b0Ab33C5FEDC2065D`. The factories have the same address on both chains:
+
+| Chain | Contract | Address |
+|---|---|---|
+| Base | MigrationPledge (implementation) | `0x1f420eb53d0c8e744182D1A69DDa6D19519568c1` |
+| Base | MigrationFactory | `0x1410a3C3885b6b82b99fa1d8A8dC6b142CB5064c` |
+| Robinhood Chain | MigrationVault (implementation) | `0x1f420eb53d0c8e744182D1A69DDa6D19519568c1` |
+| Robinhood Chain | MigrationVaultFactory | `0x1410a3C3885b6b82b99fa1d8A8dC6b142CB5064c` |
+
+A live test migration ran on these the same day: pledge and vault `0xFA985e62571A29dbD65544789462B19A35c3fD90` on both chains, sold, bridged, linked to a test launch and contributed. The production deploy, owned by token.select's Safe, will be listed here.
