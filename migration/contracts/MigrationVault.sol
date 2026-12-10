@@ -58,9 +58,10 @@ contract MigrationVault is IAny2EVMMessageReceiver, ReentrancyGuard {
     struct Terms {
         uint16 maxTeamBps; // team allocation, of total supply
         uint16 maxMarketingBps; // marketing allocation, of total supply
+        uint16 maxCommunityBps; // community allocation, of total supply, unless it streams to this vault
         uint16 maxFeeBps; // creator fee plus holder fee, of trading rewards
-        uint32 minVestingDelay; // least start delay of a team or marketing allocation
-        uint32 minVestingDuration; // least duration of a team or marketing allocation
+        uint32 minVestingDelay; // least start delay of a team, marketing or (not to the vault) community allocation
+        uint32 minVestingDuration; // least duration of the same
     }
 
     struct Config {
@@ -155,7 +156,9 @@ contract MigrationVault is IAny2EVMMessageReceiver, ReentrancyGuard {
             c.ccipRouter == address(0) || c.sourcePledge == address(0) || c.team == address(0)
                 || address(c.launchFactory) == address(0) || c.weth == address(0)
         ) revert ZeroAddress();
-        if (c.terms.maxTeamBps > BPS || c.terms.maxMarketingBps > BPS || c.terms.maxFeeBps > BPS) revert InvalidTerms();
+        if (c.terms.maxTeamBps > BPS || c.terms.maxMarketingBps > BPS || c.terms.maxCommunityBps > BPS || c.terms.maxFeeBps > BPS) {
+            revert InvalidTerms();
+        }
         _config = c;
     }
 
@@ -261,9 +264,18 @@ contract MigrationVault is IAny2EVMMessageReceiver, ReentrancyGuard {
         uint256 withReferrer = l.creatorFeeWithReferrer();
         if (withReferrer > creatorFee) creatorFee = withReferrer;
         if (creatorFee + l.holderFeeRate() > t.maxFeeBps) revert TermsBroken();
-        (uint40 teamDelay, uint40 teamDuration, uint40 marketingDelay, uint40 marketingDuration, , ) = l.getVestingSchedules();
+        (uint40 teamDelay, uint40 teamDuration, uint40 marketingDelay, uint40 marketingDuration, uint40 communityDelay, uint40 communityDuration) =
+            l.getVestingSchedules();
         if (team != 0 && (teamDelay < t.minVestingDelay || teamDuration < t.minVestingDuration)) revert TermsBroken();
         if (marketing != 0 && (marketingDelay < t.minVestingDelay || marketingDuration < t.minVestingDuration)) revert TermsBroken();
+        // A community allocation that doesn't stream to this vault is held to the same terms, whether
+        // or not a top-up is due (HEY, 10 Dec: otherwise 30% could stream to the team from hour 24)
+        (, , address community) = l.getStreamRecipients();
+        uint256 communityAlloc = l.communityRewardsAllocation();
+        if (communityAlloc != 0 && community != address(this)) {
+            if (communityAlloc * BPS > supply * t.maxCommunityBps) revert TermsBroken();
+            if (communityDelay < t.minVestingDelay || communityDuration < t.minVestingDuration) revert TermsBroken();
+        }
     }
 
     /**

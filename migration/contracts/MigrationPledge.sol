@@ -400,13 +400,18 @@ contract MigrationPledge {
         uint256 count = _venues.length;
         uint256[] memory rToken = new uint256[](count);
         uint256[] memory rEth = new uint256[](count);
+        uint256[] memory vToken = new uint256[](count);
+        uint256[] memory vEth = new uint256[](count);
         uint256 sumToken;
         for (uint256 i; i < count; ++i) {
             address pool = _venues[i].pool;
             bool tokenIs0 = IUniswapV2Pair(pool).token0() == address(token);
             _armedRef.push(PriceGuard.v2Average(pool, tokenIs0, _preparedCumulatives[i], block.timestamp - prepared));
             (rToken[i], rEth[i]) = _reserves(pool, tokenIs0);
-            sumToken += rToken[i];
+            // Weight by the pool's reserve at the reference price, not its spot reserve: a flash
+            // loan inside this transaction can move spot reserves but barely moves depth (HEY, 10 Dec)
+            (vToken[i], vEth[i]) = _atPrice(rToken[i], rEth[i], _armedRef[i]);
+            sumToken += vToken[i];
         }
 
         // The contract's own quote and the reference value, split the way sell() will split
@@ -415,15 +420,14 @@ contract MigrationPledge {
         uint256 refValue;
         if (sumToken != 0 && total != 0) {
             for (uint256 i; i < count; ++i) {
-                uint256 amount = Math.mulDiv(total, rToken[i], sumToken);
+                uint256 amount = Math.mulDiv(total, vToken[i], sumToken);
                 if (amount == 0) continue;
                 refValue += Math.mulDiv(amount, _armedRef[i], 1 << 112);
                 // What reaches the pool after the token's transfer tax, as measured on the pledges
                 uint256 arriving = totalSent == 0 ? amount : Math.mulDiv(amount, totalPledged, totalSent);
                 // Quoted at the reference price, with the pool's current depth, so a pump or dump
                 // around arm() can't move the minimum (Kimi): the pool's reserves at that price
-                (uint256 vToken, uint256 vEth) = _atPrice(rToken[i], rEth[i], _armedRef[i]);
-                quote += _amountOut(arriving, vToken, vEth);
+                quote += _amountOut(arriving, vToken[i], vEth[i]);
             }
         }
         uint256 ownMin = (quote * (BPS - _config.maxDropBps)) / BPS;
@@ -512,7 +516,8 @@ contract MigrationPledge {
     }
 
     /// @dev Sells the whole token balance across every pool that passes the price check, in
-    ///      proportion to each pool's token reserve. The last pool used takes the rounding remainder.
+    ///      proportion to each pool's token reserve at its reference price (flash-loan resistant).
+    ///      The last pool used takes the rounding remainder.
     function _sellAll() private returns (uint256 total, uint256 raised) {
         uint256 count = _venues.length;
         uint256[] memory weight = new uint256[](count);
@@ -522,7 +527,8 @@ contract MigrationPledge {
             address pool = _venues[i].pool;
             bool tokenIs0 = IUniswapV2Pair(pool).token0() == address(token);
             if (!PriceGuard.v2Ok(pool, tokenIs0, _armedRef[i], _config.maxDropBps)) continue;
-            (weight[i], ) = _reserves(pool, tokenIs0);
+            (uint256 rT, uint256 rE) = _reserves(pool, tokenIs0);
+            (weight[i], ) = _atPrice(rT, rE, _armedRef[i]); // depth at the reference price, as in arm()
             if (weight[i] == 0) continue;
             sum += weight[i];
             last = i;
