@@ -36,3 +36,16 @@ Version at `cf79810` (this code, 10 Dec 2026), test deploy owned by deploy walle
 | Robinhood Chain | MigrationVaultFactory | `0x1410a3C3885b6b82b99fa1d8A8dC6b142CB5064c` |
 
 A live test migration ran on these the same day: pledge and vault `0xFA985e62571A29dbD65544789462B19A35c3fD90` on both chains, sold, bridged, linked to a test launch and contributed. The production deploy, owned by token.select's Safe, will be listed here.
+
+## Keeper automation (12 Dec 2026, this PR)
+
+The team signs twice: `prepare()` to start the sale, and creating the new launch. token.select's keeper (`MigrationFactory.keeper`, set by the owner) may run `arm` and `sell` once the initiator has called `prepare()`; the contract's own minimum and bridge-fee limits bind it exactly as they bind the initiator. `MigrationVault.linkLaunch` is open to anyone: it still only accepts a launch the team's wallet created through the token.select factory, within the vault's terms and deadline. Tested with 19 new unit tests and a two-chain fork run of the whole flow with the real keeper.
+
+Test deploy (not for real teams), owned by deploy wallet `0xF4675f16E42f3DbDa524F6066002D9090dd196B0`, keeper `0x5769FEec949Bb7d86893D7b1Acde4C5E868dC029`. Same addresses on both chains:
+
+| Chain | Contract | Address |
+|---|---|---|
+| Base | MigrationPledge (implementation) | `0x0771bd22735521B5C6C7616e4d0e3B23eE1826Ae` |
+| Base | MigrationFactory | `0xcF1E786d2CDfc0242573d3115FEaF9e7181B988e` |
+| Robinhood Chain | MigrationVault (implementation) | `0x0771bd22735521B5C6C7616e4d0e3B23eE1826Ae` |
+| Robinhood Chain | MigrationVaultFactory | `0xcF1E786d2CDfc0242573d3115FEaF9e7181B988e` |
