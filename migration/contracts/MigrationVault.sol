@@ -204,7 +204,10 @@ contract MigrationVault is IAny2EVMMessageReceiver, ReentrancyGuard {
     // ------------------------------------------------------------------ the launch
 
     /**
-     * @notice Link the launch the ETH goes into. Only the team, only after the list has arrived
+     * @notice Link the launch the ETH goes into. Open to anyone (token.select's keeper links it as
+     *         soon as the team creates it, so the team signs once for the launch, Miles 12 Dec): the
+     *         checks below, above all that the team's wallet created it, are what make a launch
+     *         acceptable, not who calls. Only after the list has arrived
      *         (so the ETH to contribute is known), and only before `MAX_WAIT` runs out. The launch
      *         must:
      *         - come from the token.select factory, created by the team's wallet;
@@ -223,7 +226,6 @@ contract MigrationVault is IAny2EVMMessageReceiver, ReentrancyGuard {
      */
     function linkLaunch(address launch_) external {
         Config memory c = _config;
-        if (msg.sender != c.team) revert NotTeam();
         if (closed) revert IsClosed();
         if (listRoot == bytes32(0)) revert NoList();
         uint256 waitEnds = listReceivedAt + MAX_WAIT;

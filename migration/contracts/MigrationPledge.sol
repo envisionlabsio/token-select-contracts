@@ -214,6 +214,17 @@ contract MigrationPledge {
         _;
     }
 
+    /// @dev The initiator, or token.select's keeper (factory.keeper()) so the team signs once, at
+    ///      prepare(), and the keeper runs arm and sell when their windows open (Miles, 12 Dec). The
+    ///      contract's own minimum binds either way; the keeper can only add a higher floor.
+    modifier onlyInitiatorOrKeeper() {
+        if (msg.sender != _config.initiator) {
+            address k = factory.keeper();
+            if (k == address(0) || msg.sender != k) revert NotInitiator();
+        }
+        _;
+    }
+
     /// @dev The template itself can never be initialized.
     constructor() {
         _initialized = true;
@@ -348,7 +359,8 @@ contract MigrationPledge {
     // ------------------------------------------------------------------ selling
 
     /**
-     * @notice First step of the sale, only once pledging has closed (`pledgeClosesAt`): records
+     * @notice First step of the sale, and the only one the team signs: arm and sell can then be run
+     *         by token.select's keeper. Only once pledging has closed (`pledgeClosesAt`): records
      *         each V2 pool's price accumulator. `arm` can follow
      *         between `twapWindow` and `twapWindow + ARM_VALIDITY` from now. Preparing again
      *         restarts it and cancels any arming.
@@ -385,7 +397,7 @@ contract MigrationPledge {
      * @param minEth A higher floor the initiator may add, at least `minEthToSell`. It can only raise
      *               the contract's own minimum, never lower it.
      */
-    function arm(uint256 minEth) external onlyInitiator {
+    function arm(uint256 minEth) external onlyInitiatorOrKeeper {
         if (state != State.Open) revert NotOpen();
         if (minEth < _config.minEthToSell) revert ArmMinimumTooLow();
         if (block.timestamp < _config.saleOpensAt || block.timestamp >= _config.saleClosesAt) revert OutsideSaleWindow();
@@ -474,7 +486,7 @@ contract MigrationPledge {
      *                      and the transaction can't make the sale revert (AuditAgent M-1, L-2).
      * @dev msg.value is not used; the CCIP fee comes out of the sale.
      */
-    function sell(uint256 minEthOut, uint256 relayerFeeBps) external onlyInitiator nonReentrant {
+    function sell(uint256 minEthOut, uint256 relayerFeeBps) external onlyInitiatorOrKeeper nonReentrant {
         if (state != State.Open) revert NotOpen();
         if (block.timestamp >= backstopTime || block.timestamp >= _config.saleClosesAt) revert OutsideSaleWindow();
         uint256 armed = armedAt;
