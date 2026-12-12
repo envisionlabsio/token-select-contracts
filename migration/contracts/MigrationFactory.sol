@@ -24,10 +24,15 @@ contract MigrationFactory is Ownable2Step {
     address public immutable acrossSpokePool;
     address public immutable ccipRouter;
 
+    /// @notice token.select's keeper: may run a migration's arm and sell steps once its initiator
+    ///         has started the sale with prepare(). Zero: only initiators can.
+    address public keeper;
+
     address[] private _migrations;
     mapping(address => bool) public isMigration;
 
     event ImplementationSet(address indexed implementation);
+    event KeeperSet(address indexed keeper);
     event MigrationCreated(address indexed migration, address indexed token, address indexed initiator, address vault, bytes32 salt);
 
     error ZeroAddress();
@@ -57,6 +62,12 @@ contract MigrationFactory is Ownable2Step {
         if (implementation_ == address(0)) revert ZeroAddress();
         implementation = implementation_;
         emit ImplementationSet(implementation_);
+    }
+
+    /// @notice Set the keeper that may arm and sell a started sale for its initiator. Zero turns it off.
+    function setKeeper(address keeper_) external onlyOwner {
+        keeper = keeper_;
+        emit KeeperSet(keeper_);
     }
 
     /// @notice Create a migration at the address `predictMigration(salt)` returns. The config and
